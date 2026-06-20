@@ -1,0 +1,854 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>เกมวิ่งแตะคำศัพท์ AI</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- MediaPipe Pose -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+    
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Mitr:wght@400;600;700&display=swap');
+        
+        body {
+            font-family: 'Mitr', sans-serif;
+            margin: 0;
+            overflow: hidden;
+            background-color: #f0f9ff;
+            user-select: none;
+        }
+
+        /* Animations */
+        @keyframes bounce {
+            0%, 100% { transform: translateY(0); }
+            50% { transform: translateY(-10px); }
+        }
+        @keyframes pop {
+            0% { transform: scale(0.8); opacity: 0; }
+            100% { transform: scale(1); opacity: 1; }
+        }
+        @keyframes pulse-glow {
+            0%, 100% { box-shadow: 0 0 15px rgba(255, 255, 255, 0.5); }
+            50% { box-shadow: 0 0 30px rgba(255, 255, 255, 0.9); }
+        }
+
+        .animate-bounce-slow { animation: bounce 2s infinite; }
+        .animate-pop { animation: pop 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards; }
+        
+        /* Game Elements */
+        #video-element {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100vw; height: 100vh;
+            object-fit: cover;
+            transform: scaleX(-1); /* Mirror */
+            z-index: 1;
+        }
+        #canvas-element {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100vw; height: 100vh;
+            z-index: 2;
+            transform: scaleX(-1);
+            pointer-events: none;
+        }
+        
+        #game-ui {
+            position: absolute;
+            top: 0; left: 0;
+            width: 100vw; height: 100vh;
+            z-index: 10;
+            pointer-events: none; /* Let clicks pass through if needed, but we use AI tracking */
+        }
+
+        .hitbox-option {
+            position: absolute;
+            pointer-events: auto; /* For mouse fallback testing */
+            transition: all 0.2s;
+            cursor: pointer;
+        }
+
+        .screen-overlay {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            z-index: 50;
+            background: rgba(255, 255, 255, 0.9);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+        }
+
+        /* Fullscreen feedback */
+        #feedback-flash {
+            position: absolute;
+            top:0; left:0; right:0; bottom:0;
+            z-index: 20;
+            pointer-events: none;
+            opacity: 0;
+            transition: opacity 0.3s;
+        }
+
+        .glass-panel {
+            background: rgba(255, 255, 255, 0.85);
+            backdrop-filter: blur(10px);
+            border: 4px solid white;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.1);
+        }
+    </style>
+</head>
+<body>
+
+    <!-- Audio Synthesis Setup -->
+    <script>
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        function playSound(type) {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const osc = audioCtx.createOscillator();
+            const gainNode = audioCtx.createGain();
+            osc.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
+
+            if (type === 'correct') {
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(523.25, audioCtx.currentTime); // C5
+                osc.frequency.exponentialRampToValueAtTime(1046.50, audioCtx.currentTime + 0.1); // C6
+                gainNode.gain.setValueAtTime(0.3, audioCtx.currentTime);
+                gainNode.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.5);
+                osc.start();
+                osc.stop(audioCtx.currentTime + 0.5);
+            } else if (type === 'wrong') {
+                osc.type = 'sawtooth';
+                osc.frequency.setValueAtTime(300, audioCtx.currentTime);
+                osc.frequency.exponentialRampToValueAtTime(150, audioCtx.currentTime + 0.2);
+                gainNode.gain.setValueAtTime(0.3, audioCtx.currentTime);
+                gainNode.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.3);
+                osc.start();
+                osc.stop(audioCtx.currentTime + 0.3);
+            } else if (type === 'bonus') {
+                osc.type = 'square';
+                osc.frequency.setValueAtTime(400, audioCtx.currentTime);
+                osc.frequency.setValueAtTime(600, audioCtx.currentTime + 0.1);
+                osc.frequency.setValueAtTime(800, audioCtx.currentTime + 0.2);
+                gainNode.gain.setValueAtTime(0.2, audioCtx.currentTime);
+                gainNode.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 0.5);
+                osc.start();
+                osc.stop(audioCtx.currentTime + 0.5);
+            }
+        }
+    </script>
+
+    <!-- Main Menu -->
+    <div id="main-menu" class="screen-overlay bg-gradient-to-b from-blue-400 to-purple-500 text-white">
+        <h1 class="text-6xl font-bold mb-4 text-center animate-bounce-slow drop-shadow-lg">
+            🏃 แตะคำศัพท์ AI 🎯<br>
+            <span class="text-3xl text-yellow-300">ฮาร์ดแวร์คอมพิวเตอร์</span>
+        </h1>
+        
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-8 w-full max-w-2xl px-4">
+            <button onclick="startGameMode('vocabulary')" class="glass-panel text-gray-800 text-2xl font-bold py-6 px-6 rounded-3xl hover:scale-105 transition-transform flex items-center justify-center gap-3">
+                🎯 เริ่มเล่นเกมแตะคำศัพท์
+            </button>
+            <button onclick="showSettings()" class="glass-panel text-gray-800 text-2xl font-bold py-6 px-6 rounded-3xl hover:scale-105 transition-transform flex items-center justify-center gap-3">
+                ⚙️ โหมดครูผู้สอน
+            </button>
+            <button onclick="showLeaderboard()" class="glass-panel text-gray-800 text-2xl font-bold py-6 px-6 rounded-3xl hover:scale-105 transition-transform flex items-center justify-center gap-3">
+                🏆 ตารางคะแนน
+            </button>
+            
+            <!-- Extra Features Placeholders -->
+            <button onclick="alert('โหมดนี้กำลังอยู่ในช่วงพัฒนาจ้า! เล่นโหมดหลักไปก่อนนะ')" class="bg-white/50 text-gray-800 text-xl font-bold py-4 px-6 rounded-3xl hover:scale-105 transition-transform flex items-center justify-center gap-3 border-2 border-white border-dashed">
+                ⚽ ฟุตบอลแตะคำศัพท์
+            </button>
+            <button onclick="alert('โหมดนี้กำลังอยู่ในช่วงพัฒนาจ้า!')" class="bg-white/50 md:col-span-2 text-gray-800 text-xl font-bold py-4 px-6 rounded-3xl hover:scale-105 transition-transform flex items-center justify-center gap-3 border-2 border-white border-dashed">
+                🏃 วิ่งซิกแซกกรวย
+            </button>
+        </div>
+        
+        <div class="mt-8 text-center text-sm bg-black/20 p-4 rounded-xl">
+            <p>💡 วิธีเล่น: ถอยห่างจากกล้องให้เห็นครึ่งตัวหรือเต็มตัว แล้วใช้มือแตะที่คำศัพท์บนหน้าจอ</p>
+        </div>
+    </div>
+
+    <!-- Settings Menu (Teacher Mode) -->
+    <div id="settings-menu" class="screen-overlay hidden">
+        <div class="glass-panel p-8 rounded-3xl w-full max-w-md text-gray-800">
+            <h2 class="text-4xl font-bold mb-6 text-center text-blue-600">⚙️ โหมดครูผู้สอน</h2>
+            
+            <div class="mb-4">
+                <label class="block text-xl font-bold mb-2">เวลาแข่งขัน (วินาที)</label>
+                <input type="number" id="setting-time" value="60" class="w-full text-2xl p-3 border-4 border-blue-200 rounded-xl focus:outline-none focus:border-blue-500">
+            </div>
+            
+            <div class="mb-4">
+                <label class="block text-xl font-bold mb-2">จำนวนข้อที่สุ่ม</label>
+                <input type="number" id="setting-questions" value="10" min="2" max="20" class="w-full text-2xl p-3 border-4 border-blue-200 rounded-xl focus:outline-none focus:border-blue-500">
+            </div>
+
+            <div class="mb-6">
+                <label class="block text-xl font-bold mb-2">สีของกรอบคำศัพท์</label>
+                <select id="setting-color" class="w-full text-2xl p-3 border-4 border-blue-200 rounded-xl">
+                    <option value="multi">🌈 สุ่มสีสดใส</option>
+                    <option value="blue">🔵 สีฟ้า</option>
+                    <option value="green">🟢 สีเขียว</option>
+                </select>
+            </div>
+
+            <div class="flex gap-4">
+                <button onclick="saveSettings()" class="flex-1 bg-green-500 text-white text-2xl font-bold py-4 rounded-xl hover:bg-green-600 shadow-lg">บันทึก</button>
+                <button onclick="hideSettings()" class="flex-1 bg-gray-400 text-white text-2xl font-bold py-4 rounded-xl hover:bg-gray-500 shadow-lg">ยกเลิก</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Leaderboard -->
+    <div id="leaderboard-menu" class="screen-overlay hidden">
+        <div class="glass-panel p-8 rounded-3xl w-full max-w-lg text-gray-800 flex flex-col h-[80vh]">
+            <h2 class="text-4xl font-bold mb-6 text-center text-yellow-500 drop-shadow-md">🏆 TOP 10 🏆</h2>
+            
+            <div class="flex-1 overflow-y-auto mb-6 bg-white/50 rounded-xl p-4">
+                <table class="w-full text-left text-lg">
+                    <thead>
+                        <tr class="border-b-4 border-gray-300">
+                            <th class="py-2">อันดับ</th>
+                            <th>ชื่อ</th>
+                            <th>คะแนน</th>
+                            <th>วันที่</th>
+                        </tr>
+                    </thead>
+                    <tbody id="leaderboard-body">
+                        <!-- Data injected via JS -->
+                    </tbody>
+                </table>
+            </div>
+
+            <button onclick="hideLeaderboard()" class="w-full bg-red-500 text-white text-2xl font-bold py-4 rounded-xl hover:bg-red-600 shadow-lg">ปิดตาราง</button>
+        </div>
+    </div>
+
+    <!-- Loading Screen for AI -->
+    <div id="loading-screen" class="screen-overlay hidden bg-blue-900 text-white z-50">
+        <div class="text-center">
+            <div class="inline-block animate-spin rounded-full h-24 w-24 border-t-8 border-b-8 border-yellow-400 mb-6"></div>
+            <h2 class="text-4xl font-bold animate-pulse">กำลังเปิดกล้องและ AI...</h2>
+            <p class="text-xl mt-4 text-blue-200">กรุณาอนุญาตให้ใช้งานกล้อง</p>
+        </div>
+    </div>
+
+    <!-- The Game Area -->
+    <div id="game-container" class="hidden w-full h-full relative overflow-hidden bg-black">
+        <video id="video-element" autoplay playsinline></video>
+        <canvas id="canvas-element"></canvas>
+        
+        <!-- Feedback flash -->
+        <div id="feedback-flash"></div>
+
+        <!-- UI Overlay -->
+        <div id="game-ui">
+            <!-- Top Bar -->
+            <div class="absolute top-4 left-4 right-4 flex justify-between items-start">
+                <!-- Score -->
+                <div class="glass-panel px-6 py-3 rounded-2xl">
+                    <p class="text-gray-500 text-lg font-bold uppercase">คะแนน</p>
+                    <p class="text-5xl font-bold text-blue-600" id="ui-score">0</p>
+                </div>
+
+                <!-- Command Box -->
+                <div id="command-box" class="glass-panel px-8 py-4 rounded-3xl max-w-xl text-center transform transition-transform animate-pop hidden">
+                    <p class="text-gray-600 text-xl font-bold mb-1">ให้แตะที่...</p>
+                    <p class="text-4xl md:text-5xl font-bold text-pink-600" id="ui-command">หน่วยประมวลผล</p>
+                </div>
+
+                <!-- Timer -->
+                <div class="glass-panel px-6 py-3 rounded-2xl text-center">
+                    <p class="text-gray-500 text-lg font-bold uppercase">เวลา</p>
+                    <p class="text-5xl font-bold text-red-500" id="ui-time">60</p>
+                </div>
+            </div>
+
+            <!-- Options Container -->
+            <div id="options-container" class="absolute w-full h-full pointer-events-none">
+                <!-- Options injected via JS -->
+            </div>
+
+            <!-- Bonus Banner -->
+            <div id="bonus-banner" class="absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 hidden z-40">
+                <div class="bg-yellow-400 text-red-600 px-10 py-6 border-8 border-white rounded-[3rem] shadow-2xl animate-bounce">
+                    <h2 class="text-7xl font-black italic tracking-wider">⚡ BONUS ROUND ⚡</h2>
+                    <p class="text-3xl text-center font-bold mt-2 text-black">เวลา 10 วินาที ! (+50 คะแนน)</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- End Game Screen -->
+    <div id="end-screen" class="screen-overlay hidden bg-gradient-to-tr from-indigo-500 via-purple-500 to-pink-500 text-white z-50">
+        <div class="bg-white/20 backdrop-blur-xl p-10 rounded-[3rem] text-center max-w-2xl border-4 border-white shadow-2xl">
+            <h2 class="text-6xl font-black mb-2 text-yellow-300 drop-shadow-lg">หมดเวลา!</h2>
+            <p class="text-2xl mb-8">จบเกมแล้ว เก่งมากๆ 🎉</p>
+            
+            <div class="grid grid-cols-2 gap-4 mb-8">
+                <div class="bg-white/80 text-gray-800 p-4 rounded-2xl">
+                    <p class="text-lg font-bold">🏆 คะแนนรวม</p>
+                    <p class="text-5xl font-black text-blue-600" id="end-score">0</p>
+                </div>
+                <div class="bg-white/80 text-gray-800 p-4 rounded-2xl">
+                    <p class="text-lg font-bold">🏃 แตะสำเร็จ</p>
+                    <p class="text-5xl font-black text-green-500" id="end-success">0</p>
+                </div>
+                <div class="bg-white/80 text-gray-800 p-4 rounded-2xl col-span-2">
+                    <p class="text-lg font-bold">⚡ เวลาเฉลี่ยต่อครั้ง</p>
+                    <p class="text-4xl font-black text-purple-600"><span id="end-avg-time">0</span> วิ</p>
+                </div>
+            </div>
+
+            <div class="mb-8">
+                <input type="text" id="player-name" placeholder="ใส่ชื่อของคุณ" class="w-full text-center text-3xl p-4 rounded-2xl text-gray-800 focus:outline-none focus:ring-4 focus:ring-yellow-400">
+            </div>
+
+            <div class="flex gap-4">
+                <button onclick="saveScoreAndMenu()" class="flex-1 bg-yellow-400 text-red-700 text-3xl font-black py-5 rounded-2xl hover:bg-yellow-300 shadow-xl transition-transform hover:scale-105">
+                    บันทึก & เมนูหลัก
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- 1. Database & Settings ---
+        const vocabData = {
+            "หน่วยนำเข้า": [
+                {th: "เม้าส์", en: "Mouse"},
+                {th: "คีย์บอร์ด", en: "Keyboard"},
+                {th: "กล้อง", en: "Camera"}
+            ],
+            "หน่วยประมวลผล": [
+                {th: "ซีพียู", en: "CPU"}
+            ],
+            "หน่วยแสดงผล": [
+                {th: "จอภาพ", en: "Monitor"},
+                {th: "ลำโพง", en: "Speaker"},
+                {th: "โปรเจคเตอร์", en: "Projector"},
+                {th: "เครื่องปริ้น", en: "Printer"}
+            ],
+            "หน่วยจัดเก็บ": [
+                {th: "แรม", en: "RAM"},
+                {th: "ฮาร์ดดิสก์", en: "Harddisk"},
+                {th: "แฟลชไดร์ฟ", en: "Flash Drive"}
+            ]
+        };
+
+        const flatVocabList = [];
+        for (let category in vocabData) {
+            vocabData[category].forEach(item => {
+                flatVocabList.push({...item, category: category});
+            });
+        }
+
+        let settings = {
+            time: 60,
+            questions: 10,
+            color: 'multi'
+        };
+
+        // --- 2. Game State Variables ---
+        let score = 0;
+        let timeLeft = 0;
+        let gameTimer = null;
+        let questionTimer = null;
+        let currentQuestionCount = 0;
+        let successCount = 0;
+        let gameStartTime = 0;
+        let currentTargetCategory = "";
+        let isBonusRound = false;
+        let bonusTimeLeft = 0;
+        let isPlaying = false;
+        let canTouch = false; // Debounce flag
+        let currentOptions = [];
+        let specificBonusTarget = null; // For bonus mode (specific item)
+
+        // --- 3. MediaPipe Setup ---
+        const videoElement = document.getElementById('video-element');
+        const canvasElement = document.getElementById('canvas-element');
+        const canvasCtx = canvasElement.getContext('2d');
+        
+        let pose;
+        let camera;
+        let isCameraInit = false;
+
+        async function initAI() {
+            if (isCameraInit) return;
+            
+            document.getElementById('loading-screen').classList.remove('hidden');
+
+            pose = new Pose({locateFile: (file) => {
+                return `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`;
+            }});
+
+            pose.setOptions({
+                modelComplexity: 1, // 0 for faster, 1 for better accuracy. 1 is usually okay on modern devices.
+                smoothLandmarks: true,
+                enableSegmentation: false,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            pose.onResults(onResults);
+
+            camera = new Camera(videoElement, {
+                onFrame: async () => {
+                    await pose.send({image: videoElement});
+                },
+                width: 1280,
+                height: 720
+            });
+
+            await camera.start();
+            
+            // Resize canvas to match video
+            function resizeCanvas() {
+                canvasElement.width = videoElement.clientWidth;
+                canvasElement.height = videoElement.clientHeight;
+            }
+            window.addEventListener('resize', resizeCanvas);
+            resizeCanvas();
+
+            isCameraInit = true;
+            document.getElementById('loading-screen').classList.add('hidden');
+        }
+
+        function onResults(results) {
+            if (!results.poseLandmarks) return;
+
+            // Clear canvas
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+            // Draw skeleton on canvas for visual feedback
+            // We only need upper body mostly. Indices: 11-24, wrists are 15,16, index fingers 19,20
+            const drawPoint = (index, color) => {
+                const landmark = results.poseLandmarks[index];
+                if (landmark && landmark.visibility > 0.5) {
+                    // Coordinates in canvas are mirrored already via CSS, but MediaPipe gives absolute normalized.
+                    // Actually, if canvas is CSS-scaled(-1), we draw normally, browser mirrors it.
+                    canvasCtx.beginPath();
+                    canvasCtx.arc(landmark.x * canvasElement.width, landmark.y * canvasElement.height, 15, 0, 2 * Math.PI);
+                    canvasCtx.fillStyle = color;
+                    canvasCtx.fill();
+                    canvasCtx.lineWidth = 4;
+                    canvasCtx.strokeStyle = 'white';
+                    canvasCtx.stroke();
+                }
+            };
+
+            // Draw Hands (Index fingers & Wrists) - The "Pointers"
+            drawPoint(15, '#ff0055'); // Left Wrist
+            drawPoint(16, '#00aaff'); // Right Wrist
+            drawPoint(19, '#ff0055'); // Left Index
+            drawPoint(20, '#00aaff'); // Right Index
+            
+            canvasCtx.restore();
+
+            // Collision Detection with DOM Elements
+            if (isPlaying && canTouch) {
+                checkTouch(results.poseLandmarks);
+            }
+        }
+
+        // --- 4. Game Logic ---
+
+        function checkTouch(landmarks) {
+            // Check wrist and index fingers
+            const checkIndices = [15, 16, 19, 20];
+            
+            for (let i of checkIndices) {
+                const lm = landmarks[i];
+                if (lm && lm.visibility > 0.6) {
+                    // Need to map coordinates. Because video is CSS scaleX(-1), the normalized X needs to be inverted.
+                    const screenX = (1 - lm.x) * window.innerWidth;
+                    const screenY = lm.y * window.innerHeight;
+
+                    // Get DOM elements at this position
+                    const elements = document.elementsFromPoint(screenX, screenY);
+                    for (let el of elements) {
+                        if (el.classList.contains('hitbox-option') && canTouch) {
+                            handleAnswerSelection(el);
+                            return; // Break out after first touch
+                        }
+                    }
+                }
+            }
+        }
+
+        function handleAnswerSelection(element) {
+            canTouch = false; // debounce
+            
+            const isCorrect = element.dataset.correct === 'true';
+            const itemName = element.dataset.name;
+
+            if (isCorrect) {
+                score += isBonusRound ? 50 : 10;
+                successCount++;
+                playSound('correct');
+                showFeedbackFlash('bg-green-500');
+                
+                // Animate correct answer
+                element.classList.add('scale-125', 'bg-green-400', 'text-white', 'border-green-600');
+                element.innerHTML += '<div class="absolute top-0 right-0 -mt-4 -mr-4 text-5xl">✅</div>';
+            } else {
+                score = Math.max(0, score - 5);
+                playSound('wrong');
+                showFeedbackFlash('bg-red-500');
+                
+                // Animate wrong answer
+                element.classList.add('scale-90', 'bg-red-400', 'text-white', 'border-red-600', 'opacity-50');
+                element.innerHTML += '<div class="absolute top-0 right-0 -mt-4 -mr-4 text-5xl">❌</div>';
+            }
+
+            updateUI();
+
+            // Speak feedback (Optional, might overlap. Just playing sound is faster)
+            
+            // Wait a moment then show next question
+            setTimeout(() => {
+                if (timeLeft > 0 && currentQuestionCount < settings.questions) {
+                    generateQuestion();
+                } else if (currentQuestionCount >= settings.questions) {
+                    endGame();
+                }
+            }, 1000);
+        }
+
+        function showFeedbackFlash(colorClass) {
+            const flash = document.getElementById('feedback-flash');
+            flash.className = ''; // reset
+            flash.classList.add('opacity-30', colorClass);
+            setTimeout(() => {
+                flash.classList.remove('opacity-30');
+                flash.classList.add('opacity-0');
+            }, 300);
+        }
+
+        async function startGameMode(mode) {
+            document.getElementById('main-menu').classList.add('hidden');
+            
+            // Initialize camera and AI if not ready
+            if (!isCameraInit) {
+                await initAI();
+            }
+
+            // Reset Game Stats
+            score = 0;
+            successCount = 0;
+            timeLeft = parseInt(settings.time);
+            currentQuestionCount = 0;
+            isBonusRound = false;
+            gameStartTime = Date.now();
+            updateUI();
+
+            document.getElementById('game-container').classList.remove('hidden');
+            
+            // Start Countdown sequence
+            speakText("เตรียมตัวเริ่มเกม");
+            showBigText("3", 1000);
+            setTimeout(() => showBigText("2", 1000), 1000);
+            setTimeout(() => showBigText("1", 1000), 2000);
+            setTimeout(() => {
+                showBigText("เริ่ม!", 1000);
+                startGameLoop();
+            }, 3000);
+        }
+
+        function showBigText(text, duration) {
+            const box = document.getElementById('command-box');
+            box.classList.remove('hidden');
+            document.getElementById('ui-command').innerText = text;
+            document.querySelector('#command-box p:first-child').style.display = 'none'; // hide "ให้แตะที่"
+            
+            if (duration) {
+                setTimeout(() => { box.classList.add('hidden'); }, duration);
+            }
+        }
+
+        function startGameLoop() {
+            isPlaying = true;
+            document.getElementById('command-box').classList.remove('hidden');
+            document.querySelector('#command-box p:first-child').style.display = 'block';
+
+            gameTimer = setInterval(() => {
+                timeLeft--;
+                updateUI();
+
+                // Check Bonus Round trigger (Every 20 sec, not at 0)
+                if (timeLeft > 0 && timeLeft % 20 === 0 && !isBonusRound) {
+                    triggerBonusRound();
+                }
+
+                if (timeLeft <= 0) {
+                    endGame();
+                }
+            }, 1000);
+
+            generateQuestion();
+        }
+
+        function generateQuestion() {
+            if (!isPlaying || isBonusRound) return;
+            
+            currentQuestionCount++;
+            canTouch = false;
+
+            // Pick a random category
+            const categories = Object.keys(vocabData);
+            currentTargetCategory = categories[Math.floor(Math.random() * categories.length)];
+
+            // Pick 1 correct item
+            const correctItems = vocabData[currentTargetCategory];
+            const correctItem = correctItems[Math.floor(Math.random() * correctItems.length)];
+
+            // Pick 2 wrong items from other categories
+            let wrongItems = flatVocabList.filter(item => item.category !== currentTargetCategory);
+            // Shuffle and pick 2
+            wrongItems.sort(() => 0.5 - Math.random());
+            const wrongItem1 = wrongItems[0];
+            const wrongItem2 = wrongItems[1];
+
+            const options = [
+                { ...correctItem, isCorrect: true },
+                { ...wrongItem1, isCorrect: false },
+                { ...wrongItem2, isCorrect: false }
+            ];
+
+            // Shuffle options
+            options.sort(() => 0.5 - Math.random());
+
+            // Update UI
+            document.getElementById('ui-command').innerText = `แตะที่ ${currentTargetCategory}`;
+            document.getElementById('ui-command').className = "text-4xl md:text-5xl font-bold text-pink-600 animate-pop";
+            
+            speakText(`แตะที่ ${currentTargetCategory}`);
+
+            renderOptions(options);
+
+            // Small delay to prevent accidental instant touch
+            setTimeout(() => { canTouch = true; }, 500);
+        }
+
+        function triggerBonusRound() {
+            isBonusRound = true;
+            canTouch = false;
+            playSound('bonus');
+            
+            document.getElementById('options-container').innerHTML = ''; // clear current
+            document.getElementById('command-box').classList.add('hidden');
+            document.getElementById('bonus-banner').classList.remove('hidden');
+
+            speakText("โบนัส ราว! เวลาสิบวินาที");
+
+            // Prepare specific target
+            const targetItem = flatVocabList[Math.floor(Math.random() * flatVocabList.length)];
+            specificBonusTarget = targetItem;
+
+            setTimeout(() => {
+                document.getElementById('bonus-banner').classList.add('hidden');
+                document.getElementById('command-box').classList.remove('hidden');
+                document.getElementById('ui-command').innerText = `แตะที่ "${targetItem.th}"`;
+                document.getElementById('ui-command').className = "text-5xl font-black text-yellow-400 animate-pop drop-shadow-md";
+                
+                speakText(`แตะที่ ${targetItem.th}`);
+
+                // Generate 3 random locations for options (1 correct, 2 wrong)
+                let wrongItems = flatVocabList.filter(item => item.th !== targetItem.th);
+                wrongItems.sort(() => 0.5 - Math.random());
+                
+                const options = [
+                    { ...targetItem, isCorrect: true },
+                    { ...wrongItems[0], isCorrect: false },
+                    { ...wrongItems[1], isCorrect: false }
+                ];
+                options.sort(() => 0.5 - Math.random());
+                
+                renderOptions(options);
+                
+                canTouch = true;
+                bonusTimeLeft = 10;
+                
+                // Auto exit bonus after 10s if not touched
+                setTimeout(() => {
+                    if (isBonusRound) {
+                        isBonusRound = false;
+                        generateQuestion(); // resume normal
+                    }
+                }, 10000);
+
+            }, 3000); // Show banner for 3s
+        }
+
+        function renderOptions(options) {
+            const container = document.getElementById('options-container');
+            container.innerHTML = '';
+
+            // Pre-defined screen positions to avoid overlapping (Left, Center, Right) or corners
+            // We use absolute positioning with percentages
+            const positions = [
+                { left: '10%', top: '30%' },
+                { left: '40%', top: '60%' },
+                { left: '70%', top: '20%' },
+                { left: '15%', top: '65%' },
+                { left: '65%', top: '60%' },
+            ];
+            
+            // Shuffle positions
+            positions.sort(() => 0.5 - Math.random());
+
+            const colors = ['bg-blue-100 border-blue-400 text-blue-800', 'bg-pink-100 border-pink-400 text-pink-800', 'bg-yellow-100 border-yellow-400 text-yellow-800'];
+
+            options.forEach((opt, index) => {
+                const el = document.createElement('div');
+                
+                // Color based on settings
+                let colorClass = colors[index % colors.length];
+                if (settings.color === 'blue') colorClass = 'bg-blue-50 border-blue-500 text-blue-900';
+                if (settings.color === 'green') colorClass = 'bg-green-50 border-green-500 text-green-900';
+
+                el.className = `hitbox-option animate-pop ${colorClass} border-4 rounded-[2rem] shadow-xl p-6 md:p-8 flex flex-col items-center justify-center transform hover:scale-105 pointer-events-auto select-none`;
+                
+                // Apply random position from the selected safe positions
+                el.style.left = positions[index].left;
+                el.style.top = positions[index].top;
+                
+                // Mobile size adjustments
+                el.style.width = window.innerWidth < 768 ? '140px' : '220px';
+                el.style.height = window.innerWidth < 768 ? '140px' : '220px';
+
+                el.dataset.correct = opt.isCorrect;
+                el.dataset.name = opt.th;
+
+                // Content
+                el.innerHTML = `
+                    <p class="text-2xl md:text-3xl font-black mb-1 text-center leading-tight">${opt.th}</p>
+                    <p class="text-sm md:text-base font-bold opacity-70 text-center">${opt.en}</p>
+                `;
+
+                // Add mouse click support for testing on PC without camera
+                el.onclick = () => {
+                    if (canTouch) handleAnswerSelection(el);
+                };
+
+                container.appendChild(el);
+            });
+        }
+
+        function updateUI() {
+            document.getElementById('ui-score').innerText = score;
+            document.getElementById('ui-time').innerText = timeLeft;
+        }
+
+        function endGame() {
+            isPlaying = false;
+            canTouch = false;
+            clearInterval(gameTimer);
+            document.getElementById('options-container').innerHTML = '';
+            document.getElementById('command-box').classList.add('hidden');
+            
+            // Calculate stats
+            const totalTimePlayed = (Date.now() - gameStartTime) / 1000;
+            const avgTime = successCount > 0 ? (totalTimePlayed / successCount).toFixed(2) : 0;
+
+            document.getElementById('end-score').innerText = score;
+            document.getElementById('end-success').innerText = successCount;
+            document.getElementById('end-avg-time').innerText = avgTime;
+
+            speakText(`จบเกม ได้ไป ${score} คะแนน`);
+            
+            document.getElementById('end-screen').classList.remove('hidden');
+        }
+
+        // --- 5. UI & Settings Functions ---
+
+        function showSettings() { document.getElementById('settings-menu').classList.remove('hidden'); }
+        function hideSettings() { document.getElementById('settings-menu').classList.add('hidden'); }
+        
+        function saveSettings() {
+            settings.time = document.getElementById('setting-time').value;
+            settings.questions = document.getElementById('setting-questions').value;
+            settings.color = document.getElementById('setting-color').value;
+            hideSettings();
+            alert('บันทึกการตั้งค่าแล้ว');
+        }
+
+        // --- 6. Leaderboard (localStorage) ---
+        
+        function getLeaderboard() {
+            const data = localStorage.getItem('aiHardwareLeaderboard');
+            return data ? JSON.parse(data) : [];
+        }
+
+        function saveScoreAndMenu() {
+            const nameInput = document.getElementById('player-name').value.trim() || 'นักเรียนลึกลับ';
+            const board = getLeaderboard();
+            const dateStr = new Date().toLocaleDateString('th-TH');
+            
+            board.push({ name: nameInput, score: score, date: dateStr });
+            // Sort by score desc
+            board.sort((a, b) => b.score - a.score);
+            // Keep top 10
+            const top10 = board.slice(0, 10);
+            localStorage.setItem('aiHardwareLeaderboard', JSON.stringify(top10));
+
+            document.getElementById('end-screen').classList.add('hidden');
+            document.getElementById('game-container').classList.add('hidden');
+            document.getElementById('main-menu').classList.remove('hidden');
+        }
+
+        function showLeaderboard() {
+            const board = getLeaderboard();
+            const tbody = document.getElementById('leaderboard-body');
+            tbody.innerHTML = '';
+            
+            if (board.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="4" class="text-center py-4 text-gray-500">ยังไม่มีข้อมูลคะแนน</td></tr>';
+            } else {
+                board.forEach((entry, index) => {
+                    let rankIcon = index === 0 ? '🥇' : index === 1 ? '🥈' : index === 2 ? '🥉' : (index + 1);
+                    tbody.innerHTML += `
+                        <tr class="border-b border-gray-200 hover:bg-white/50 transition-colors">
+                            <td class="py-3 font-bold text-xl">${rankIcon}</td>
+                            <td class="font-bold text-lg text-blue-800">${entry.name}</td>
+                            <td class="font-black text-2xl text-pink-600">${entry.score}</td>
+                            <td class="text-sm text-gray-600">${entry.date}</td>
+                        </tr>
+                    `;
+                });
+            }
+
+            document.getElementById('leaderboard-menu').classList.remove('hidden');
+        }
+
+        function hideLeaderboard() {
+            document.getElementById('leaderboard-menu').classList.add('hidden');
+        }
+
+        // --- 7. Text-to-Speech ---
+        function speakText(text) {
+            if ('speechSynthesis' in window) {
+                window.speechSynthesis.cancel(); // cancel pending
+                const utterance = new SpeechSynthesisUtterance(text);
+                utterance.lang = 'th-TH';
+                utterance.rate = 0.9; // slightly slower for clarity
+                utterance.pitch = 1.2; // higher pitch for kids
+                window.speechSynthesis.speak(utterance);
+            }
+        }
+
+        // Initial setup for mobile touch handling (prevent default zoom/scroll)
+        document.addEventListener('touchmove', function (event) {
+            if (event.scale !== 1) { event.preventDefault(); }
+        }, { passive: false });
+
+    </script>
+</body>
+</html>
